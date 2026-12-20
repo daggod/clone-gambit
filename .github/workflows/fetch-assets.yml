@@ -1,0 +1,44 @@
+name: Fetch remaining project files
+on:
+  push:
+    paths:
+      - .github/workflows/fetch-assets.yml
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download files and check hashes
+        run: |
+          set -euo pipefail
+          base="https://filebin.net/cg09dfb41d39f1b7c3d296"
+          ua="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+          mkdir -p public/engine
+          curl -fsSL -A "$ua" -c jar.txt -o /dev/null "$base"
+          get() {
+            curl -fsSL -A "$ua" -c jar.txt -b jar.txt -o /dev/null "$base/$1"
+            curl -fsSL -A "$ua" -L -c jar.txt -b jar.txt -o "$2" "$base/$1"
+          }
+          get stockfish-19-lite-single.js public/engine/stockfish-19-lite-single.js
+          get License.txt public/engine/License.txt
+          get package-lock.json package-lock.json
+          get stockfish-19-lite-single.wasm public/engine/stockfish-19-lite-single.wasm
+          rm -f jar.txt
+          printf '%s  %s\n' \
+            '2ecba87750dc4dbd47085c1975610980f0cedba87ebab2e47a91f43ba5c3404c' 'public/engine/stockfish-19-lite-single.js' \
+            '0b383d5a63da644f628d99c33976ea6487ed89aaa59f0b3257992deac1171e6b' 'public/engine/License.txt' \
+            '68972338c81ec3caf68a34aa28afc69ad932455fea3625f819fff671b8c74734' 'package-lock.json' \
+            'ee4f115bdb2d32cadf96cada104a05b5ec257d7ad6f57582190b49bc71f096de' 'public/engine/stockfish-19-lite-single.wasm' \
+            | sha256sum -c -
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git rm -q .github/workflows/fetch-assets.yml
+          git config user.name "Freebuff"
+          git config user.email "noreply@freebuff.com"
+          git add public/engine package-lock.json
+          git commit -m "Add Stockfish engine files and package-lock.json"
+          git push
