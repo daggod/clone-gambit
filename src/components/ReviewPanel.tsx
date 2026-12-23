@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { Copy, Cpu, Sparkles } from 'lucide-react';
 import type { MoveRecord, GameResult } from '../lib/game';
+import { VERDICT_META } from '../lib/analysis';
 import {
   formatNodes,
   formatWhiteEval,
   pvToLine,
   summarizeEval,
-  verdictLabel,
   winProbabilityWhite,
   type EngineStatus,
   type LiveAnalysis,
@@ -18,6 +18,8 @@ interface ReviewPanelProps {
   engineStatus: EngineStatus;
   engineError: string | null;
   result: GameResult | null;
+  /** False hides the evaluation, ratings and accuracy for the match. */
+  showEval: boolean;
   onCopyPgn: () => void;
 }
 
@@ -43,6 +45,7 @@ export function ReviewPanel({
   engineStatus,
   engineError,
   result,
+  showEval,
   onCopyPgn,
 }: ReviewPanelProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -59,9 +62,14 @@ export function ReviewPanel({
     : null;
 
   const reviewCounts = useMemo(() => {
-    const counts = { inaccuracy: 0, mistake: 0, blunder: 0 };
+    const counts = { inaccuracy: 0, mistake: 0, miss: 0, blunder: 0 };
     graded.forEach((move) => {
-      if (move.verdict === 'inaccuracy' || move.verdict === 'mistake' || move.verdict === 'blunder') {
+      if (
+        move.verdict === 'inaccuracy' ||
+        move.verdict === 'mistake' ||
+        move.verdict === 'miss' ||
+        move.verdict === 'blunder'
+      ) {
         counts[move.verdict] += 1;
       }
     });
@@ -84,6 +92,9 @@ export function ReviewPanel({
   }
   if (reviewCounts.mistake > 0) {
     issueParts.push(`${reviewCounts.mistake} ${reviewCounts.mistake === 1 ? 'mistake' : 'mistakes'}`);
+  }
+  if (reviewCounts.miss > 0) {
+    issueParts.push(`${reviewCounts.miss} ${reviewCounts.miss === 1 ? 'miss' : 'misses'}`);
   }
   if (reviewCounts.inaccuracy > 0) {
     issueParts.push(`${reviewCounts.inaccuracy} ${reviewCounts.inaccuracy === 1 ? 'inaccuracy' : 'inaccuracies'}`);
@@ -116,37 +127,52 @@ export function ReviewPanel({
       )}
 
       <section className="eval-section" aria-label="Position evaluation">
-        <div className="eval-top">
-          <div>
-            <div className="eval-value">{evalLabel}</div>
-            <p className="eval-summary">{summaryText(live, engineStatus, result)}</p>
-          </div>
-          <div className="eval-icon" aria-hidden="true"><Cpu size={20} /></div>
-        </div>
+        {showEval ? (
+          <>
+            <div className="eval-top">
+              <div>
+                <div className="eval-value">{evalLabel}</div>
+                <p className="eval-summary">{summaryText(live, engineStatus, result)}</p>
+              </div>
+              <div className="eval-icon" aria-hidden="true"><Cpu size={20} /></div>
+            </div>
 
-        <div
-          className={`eval-track ${isPending ? 'is-pending' : ''}`}
-          role="img"
-          aria-label={`White has ${Math.round(share * 100)} percent of the evaluation`}
-        >
-          <div className="eval-track-fill" style={{ width: `${share * 100}%` }} />
-          <span className="eval-track-mid" />
-        </div>
-        <div className="eval-ends">
-          <span>White</span>
-          <span>Black</span>
-        </div>
+            <div
+              className={`eval-track ${isPending ? 'is-pending' : ''}`}
+              role="img"
+              aria-label={`White has ${Math.round(share * 100)} percent of the evaluation`}
+            >
+              <div className="eval-track-fill" style={{ width: `${share * 100}%` }} />
+              <span className="eval-track-mid" />
+            </div>
+            <div className="eval-ends">
+              <span>White</span>
+              <span>Black</span>
+            </div>
 
-        {pvLine && (
-          <div className="pv-line">
-            <span className="mini-label">Best line</span>
-            <p>{pvLine}</p>
+            {pvLine && (
+              <div className="pv-line">
+                <span className="mini-label">Best line</span>
+                <p>{pvLine}</p>
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="eval-top">
+            <div>
+              <div className="eval-value hidden-value">Hidden</div>
+              <p className="eval-summary">
+                Stockfish rating is hidden for this match. Select <strong>Show rating</strong> under the
+                board to see it again.
+              </p>
+            </div>
+            <div className="eval-icon hidden-icon" aria-hidden="true"><Cpu size={20} /></div>
           </div>
         )}
 
         <div className="engine-meta">
           <span>{metaText}</span>
-          {engineStatus === 'ready' && <span className="meta-live"><span className="live-dot" /> Live</span>}
+          {engineStatus === 'ready' && showEval && <span className="meta-live"><span className="live-dot" /> Live</span>}
         </div>
       </section>
 
@@ -158,6 +184,15 @@ export function ReviewPanel({
               <strong>No moves to grade yet</strong>
               <p>After each move you make, Stockfish shows the best line and how much you gave up.</p>
             </div>
+          </div>
+        ) : !showEval ? (
+          <div className="feedback-card hidden-feedback">
+            <div className="feedback-top">
+              <span className="card-kicker">Your last move</span>
+              <span className="verdict-pill pending">Hidden</span>
+            </div>
+            <div className="feedback-move"><span>{lastUserMove.san}</span></div>
+            <p>Your move rating is hidden for this match. Select Show rating to see it.</p>
           </div>
         ) : lastUserMove.verdict === undefined ? (
           <div className="feedback-card is-loading" aria-live="polite">
@@ -182,7 +217,7 @@ export function ReviewPanel({
             <div className="feedback-top">
               <span className="card-kicker">Your last move</span>
               <span className={`verdict-pill ${lastUserMove.verdict}`}>
-                {verdictLabel(lastUserMove.verdict)}
+                {VERDICT_META[lastUserMove.verdict].label}
               </span>
             </div>
             <div className="feedback-move">
@@ -190,11 +225,18 @@ export function ReviewPanel({
               <span className="feedback-acc">{Math.round(lastUserMove.accuracy ?? 0)}% accuracy</span>
             </div>
             <p>
-              {lastUserMove.verdict === 'best'
-                ? 'This was Stockfish’s top choice.'
-                : lastUserMove.bestSan
-                  ? `Stockfish preferred ${lastUserMove.bestSan}. You gave up ${Math.round((lastUserMove.loss ?? 0) * 100)}% of your winning chances.`
-                  : `You gave up ${Math.round((lastUserMove.loss ?? 0) * 100)}% of your winning chances.`}
+              {lastUserMove.reason ??
+                (lastUserMove.verdict === 'best'
+                  ? 'This was Stockfish’s top choice.'
+                  : lastUserMove.bestSan
+                    ? `Stockfish preferred ${lastUserMove.bestSan}. You gave up ${Math.round((lastUserMove.loss ?? 0) * 100)}% of your winning chances.`
+                    : `You gave up ${Math.round((lastUserMove.loss ?? 0) * 100)}% of your winning chances.`)}
+              {lastUserMove.verdict !== 'best' &&
+                lastUserMove.verdict !== 'book' &&
+                lastUserMove.bestSan &&
+                lastUserMove.bestSan !== lastUserMove.san && (
+                  <> Stockfish preferred {lastUserMove.bestSan}.</>
+                )}
             </p>
           </div>
         )}
@@ -205,7 +247,9 @@ export function ReviewPanel({
           <div>
             <span className="card-kicker">Move log</span>
             <div className="log-stats">
-              {accuracy !== null ? (
+              {!showEval ? (
+                <span>Ratings are hidden for this match.</span>
+              ) : accuracy !== null ? (
                 <>
                   <strong>{Math.round(accuracy)}% accuracy</strong>
                   <span>{issueParts.length > 0 ? issueParts.join(' · ') : 'No mistakes so far'}</span>
@@ -235,23 +279,30 @@ export function ReviewPanel({
         ) : (
           <div className="moves-scroll" ref={scrollRef}>
             {moves.map((move) => {
+              const hidden = !showEval;
               const tag =
-                move.actor === 'ai'
-                  ? 'AI'
-                  : move.verdict === 'unavailable'
-                    ? 'Not rated'
-                    : move.verdict
-                      ? verdictLabel(move.verdict)
-                      : 'Reviewing';
+                hidden
+                  ? '—'
+                  : move.actor === 'ai'
+                    ? 'AI'
+                    : move.verdict === 'unavailable'
+                      ? 'Not rated'
+                      : move.verdict
+                        ? VERDICT_META[move.verdict].label
+                        : 'Reviewing';
               const tagClass =
-                move.actor === 'ai'
-                  ? 'ai'
-                  : move.verdict === 'unavailable'
-                    ? 'unavailable'
-                    : move.verdict ?? 'pending';
-              const evalText = move.evalAfter
-                ? formatWhiteEval(move.evalAfter.score, move.evalAfter.turn)
-                : '…';
+                hidden
+                  ? 'pending'
+                  : move.actor === 'ai'
+                    ? 'ai'
+                    : move.verdict === 'unavailable'
+                      ? 'unavailable'
+                      : move.verdict ?? 'pending';
+              const evalText = hidden
+                ? '—'
+                : move.evalAfter
+                  ? formatWhiteEval(move.evalAfter.score, move.evalAfter.turn)
+                  : '…';
               return (
                 <div className={`move-row ${move.actor} ${tagClass}`} key={move.id}>
                   <span className="move-no">{move.color === 'w' ? `${move.moveNumber}.` : ''}</span>

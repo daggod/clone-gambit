@@ -14,6 +14,8 @@ interface BoardProps {
   evalWhiteShare: number;
   evalLabel: string;
   evalPending: boolean;
+  /** Set to false to hide the Stockfish evaluation bar. */
+  showEval?: boolean;
   onSquareClick: (square: string) => void;
   onDragStartSquare: (square: string) => void;
   onDropMove: (from: string, to: string) => void;
@@ -32,6 +34,7 @@ export function Board({
   evalWhiteShare,
   evalLabel,
   evalPending,
+  showEval = true,
   onSquareClick,
   onDragStartSquare,
   onDropMove,
@@ -57,16 +60,18 @@ export function Board({
   const share = Math.max(0, Math.min(1, evalWhiteShare));
 
   return (
-    <div className="board-stage">
-      <div
-        className={`eval-bar ${evalPending ? 'is-pending' : ''}`}
-        role="img"
-        aria-label={`Evaluation bar. White ${Math.round(share * 100)} percent, Black ${Math.round((1 - share) * 100)} percent. ${evalLabel}`}
-        title={`Stockfish evaluation: ${evalLabel}`}
-      >
-        <div className="eval-fill" style={{ height: `${share * 100}%` }} />
-        <span className="eval-mid" />
-      </div>
+    <div className={`board-stage ${showEval ? '' : 'no-eval'}`}>
+      {showEval && (
+        <div
+          className={`eval-bar ${evalPending ? 'is-pending' : ''}`}
+          role="img"
+          aria-label={`Evaluation bar. White ${Math.round(share * 100)} percent, Black ${Math.round((1 - share) * 100)} percent. ${evalLabel}`}
+          title={`Stockfish evaluation: ${evalLabel}`}
+        >
+          <div className="eval-fill" style={{ height: `${share * 100}%` }} />
+          <span className="eval-mid" />
+        </div>
+      )}
 
       <div className="board" role="grid" aria-label="Chess board">
         {Array.from({ length: 64 }, (_, index) => {

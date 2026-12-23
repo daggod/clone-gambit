@@ -1,6 +1,7 @@
 import { Chess } from 'chess.js';
 import type { Color } from './style';
-import type { EngineScore, Verdict } from './stockfish';
+import type { EngineScore } from './stockfish';
+import type { Verdict } from './analysis';
 
 export type Actor = 'you' | 'ai';
 export type Phase = 'player' | 'ai' | 'review' | 'over';
@@ -19,6 +20,7 @@ export interface MoveRecord {
   verdict?: Verdict | 'unavailable';
   loss?: number;
   accuracy?: number;
+  reason?: string;
   bestSan?: string | null;
   evalAfter?: { score: EngineScore; turn: Color };
 }

@@ -3,9 +3,9 @@
   "version": "1.0.0",
   "description": "A chess clone that learns your White and Black style, with Stockfish 19 Lite move review.",
   "scripts": {
-    "dev": "vite --host localhost --port 3000",
+    "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview --host localhost --port 3000",
+    "preview": "vite preview",
     "typecheck": "tsc --noEmit"
   },
   "keywords": [],
@@ -23,9 +23,9 @@
   "devDependencies": {
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^4.3.4",
+    "@vitejs/plugin-react": "^6.3.1",
     "typescript": "^7.1.2",
-    "vite": "^5.4.21"
+    "vite": "^8.4.4"
   },
   "private": true
 }

@@ -23,15 +23,6 @@ export interface LiveAnalysis extends AnalysisResult {
   turn: Color;
 }
 
-export type Verdict = 'best' | 'excellent' | 'good' | 'inaccuracy' | 'mistake' | 'blunder';
-
-export interface VerdictInfo {
-  verdict: Verdict;
-  loss: number;
-  accuracy: number;
-  label: string;
-}
-
 interface SearchRequest {
   fen: string;
   depth: number;
@@ -49,6 +40,9 @@ interface ActiveSearch extends SearchRequest {
 }
 
 const ENGINE_FILE = 'engine/stockfish-19-lite-single.js';
+
+/** Search depth for move review. Deep enough to see short tactics. */
+export const SEARCH_DEPTH = 16;
 
 function baseUrl(): string {
   const base = import.meta.env.BASE_URL || '/';
@@ -229,7 +223,7 @@ export class StockfishClient {
   }
 
   /** Resolves with null when a newer search replaces this one. */
-  analyze(fen: string, depth = 12): Promise<AnalysisResult | null> {
+  analyze(fen: string, depth = SEARCH_DEPTH): Promise<AnalysisResult | null> {
     if (!this.worker || !this.ready) {
       return Promise.reject(new Error('Stockfish is not ready yet.'));
     }
@@ -361,63 +355,3 @@ export function pvToLine(fen: string, pv: string[], maxPlies = 8): string {
   }
 }
 
-function winPercentForUser(
-  score: EngineScore,
-  userColor: Color,
-  turnAtPosition: Color,
-): number {
-  const white = winProbabilityWhite(score, turnAtPosition);
-  return userColor === 'w' ? white : 1 - white;
-}
-
-const VERDICT_LABELS: Record<Verdict, string> = {
-  best: 'Best move',
-  excellent: 'Excellent',
-  good: 'Good',
-  inaccuracy: 'Inaccuracy',
-  mistake: 'Mistake',
-  blunder: 'Blunder',
-};
-
-/**
- * Grade a move by how much winning chance the player gave up.
- * evalBefore and evalAfter are UCI scores for the positions before and after the move.
- */
-export function gradeMove(
-  userColor: Color,
-  evalBefore: EngineScore,
-  evalAfter: EngineScore,
-  playedUci: string,
-  bestUci: string | null,
-): VerdictInfo {
-  const before = winPercentForUser(evalBefore, userColor, userColor);
-  const afterTurn: Color = userColor === 'w' ? 'b' : 'w';
-  const after = winPercentForUser(evalAfter, userColor, afterTurn);
-  const loss = Math.max(0, before - after);
-
-  let verdict: Verdict;
-  if (playedUci === bestUci) {
-    verdict = 'best';
-  } else if (loss < 0.015) {
-    verdict = 'best';
-  } else if (loss < 0.035) {
-    verdict = 'excellent';
-  } else if (loss < 0.07) {
-    verdict = 'good';
-  } else if (loss < 0.13) {
-    verdict = 'inaccuracy';
-  } else if (loss < 0.24) {
-    verdict = 'mistake';
-  } else {
-    verdict = 'blunder';
-  }
-
-  const lossPercent = loss * 100;
-  const accuracy = Math.max(0, Math.min(100, 103.1668 * Math.exp(-0.04354 * lossPercent) - 3.1669));
-
-  return { verdict, loss, accuracy, label: VERDICT_LABELS[verdict] };
-}
-
-export function verdictLabel(verdict: Verdict): string {
-  return VERDICT_LABELS[verdict];
-}

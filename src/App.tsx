@@ -1,11 +1,23 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Chess, type Move, type Square } from 'chess.js';
-import { Check, Flag, RefreshCw, Undo2, User } from 'lucide-react';
+import { Check, Eye, EyeOff, Flag, RefreshCw, Undo2, User } from 'lucide-react';
 import { Board } from './components/Board';
 import { SidePanel } from './components/SidePanel';
 import { ReviewPanel } from './components/ReviewPanel';
+import { ReviewTab } from './components/ReviewTab';
+import { HistoryTab } from './components/HistoryTab';
 import { ConfirmModal, HowModal, PgnModal, PromotionModal, ResultModal } from './components/Modals';
 import { chooseAIMove } from './lib/ai';
+import { averageAccuracy, classifyMove, terminalAnalysis, type Verdict } from './lib/analysis';
+import { detectOpening, isBookMove } from './lib/openings';
+import {
+  clearHistoryStorage,
+  loadHistory,
+  removeGame,
+  saveHistory,
+  upsertGame,
+  type SavedGame,
+} from './lib/history';
 import {
   clearSavedProfile,
   createEmptyProfile,
@@ -22,7 +34,6 @@ import {
   type Profile,
 } from './lib/style';
 import {
-  gradeMove,
   StockfishClient,
   uciToSan,
   formatWhiteEval,
@@ -46,10 +57,33 @@ import {
 
 type PromotionPiece = 'q' | 'r' | 'b' | 'n';
 type ActiveModal = 'pgn' | 'how' | 'reset' | null;
+type AppTab = 'play' | 'review' | 'history';
 
-const SEARCH_DEPTH = 12;
 const FIDELITY_KEY = 'clone-gambit-fidelity';
+const SHOW_EVAL_KEY = 'clone-gambit-show-rating';
 const PIECE_ORDER: Record<string, number> = { q: 0, r: 1, b: 2, n: 3, p: 4 };
+
+let gameCounter = 0;
+
+function newGameKey(): string {
+  gameCounter += 1;
+  return `g-${Date.now().toString(36)}-${gameCounter}`;
+}
+
+function loadShowEval(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    return window.localStorage.getItem(SHOW_EVAL_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+/** Label a next book move with its move number, for example "3. Nc6" or "3… Nf6". */
+function nextSanLabel(san: string, plies: number): string {
+  const moveNumber = Math.floor(plies / 2) + 1;
+  return plies % 2 === 0 ? `${moveNumber}. ${san}` : `${moveNumber}… ${san}`;
+}
 
 function loadFidelity(): number {
   if (typeof window === 'undefined') return 84;
@@ -62,19 +96,6 @@ function loadFidelity(): number {
     // Ignore blocked storage.
   }
   return 84;
-}
-
-function terminalAnalysis(fen: string, outcome: GameResult): AnalysisResult {
-  const isCheckmate = outcome.type === 'checkmate';
-  return {
-    fen,
-    depth: 0,
-    score: isCheckmate ? { type: 'mate', value: 0 } : { type: 'cp', value: 0 },
-    pv: [],
-    nodes: 0,
-    nps: 0,
-    bestMove: null,
-  };
 }
 
 async function copyText(text: string): Promise<boolean> {
@@ -135,8 +156,15 @@ export default function App() {
   const [gameId, setGameId] = useState(0);
   const countedGameRef = useRef(false);
 
+  const [tab, setTab] = useState<AppTab>('play');
+  const [showEval, setShowEval] = useState<boolean>(() => loadShowEval());
+  const [historyGames, setHistoryGames] = useState<SavedGame[]>(() => loadHistory());
+  const [gameKey, setGameKey] = useState<string>(() => newGameKey());
+  const startedAtRef = useRef(Date.now());
+
   const [fen, setFen] = useState<string>(gameRef.current.fen());
   const [moves, setMoves] = useState<MoveRecord[]>([]);
+  const movesRef = useRef<MoveRecord[]>([]);
   const [phase, setPhase] = useState<Phase>('player');
   const phaseRef = useRef<Phase>('player');
   const [selected, setSelected] = useState<string | null>(null);
@@ -185,7 +213,9 @@ export default function App() {
   }
 
   function patchMove(id: number, patch: Partial<MoveRecord>) {
-    setMoves((previous) => previous.map((move) => (move.id === id ? { ...move, ...patch } : move)));
+    const next = movesRef.current.map((move) => (move.id === id ? { ...move, ...patch } : move));
+    movesRef.current = next;
+    setMoves(next);
   }
 
   // Start Stockfish once when the page opens.
@@ -231,7 +261,7 @@ export default function App() {
     // If a move is played while the engine is still loading, wait for it instead of skipping review.
     if (!engineReadyRef.current) await client.init();
     if (!engineReadyRef.current) throw new Error('Stockfish is not ready.');
-    const analysis = await client.analyze(fenToAnalyze, SEARCH_DEPTH);
+    const analysis = await client.analyze(fenToAnalyze);
     if (!analysis) throw new Error('Analysis was replaced.');
     cacheRef.current.set(fenToAnalyze, analysis);
     return analysis;
@@ -249,7 +279,15 @@ export default function App() {
 
       let after: AnalysisResult;
       if (outcome) {
-        after = terminalAnalysis(record.fenAfter, outcome);
+        after = terminalAnalysis(record.fenAfter) ?? {
+          fen: record.fenAfter,
+          depth: 0,
+          score: { type: 'cp', value: 0 },
+          pv: [],
+          nodes: 0,
+          nps: 0,
+          bestMove: null,
+        };
       } else {
         after = await analyzeFen(record.fenAfter);
         if (!isCurrent()) return;
@@ -263,7 +301,27 @@ export default function App() {
       if (record.actor === 'you') {
         const bestUci = before.bestMove ?? before.pv[0] ?? null;
         if (before.score && after.score) {
-          const info = gradeMove(record.color, before.score, after.score, record.uci, bestUci);
+          const currentMoves = movesRef.current;
+          const index = currentMoves.findIndex((move) => move.id === record.id);
+          const previous = index > 0 ? currentMoves[index - 1] : null;
+          const isRecapture = Boolean(
+            previous?.captured && previous.uci.slice(2, 4) === record.uci.slice(2, 4),
+          );
+          const twoPliesBack = previous
+            ? cacheRef.current.get(previous.fenBefore)?.score ?? null
+            : null;
+          const info = classifyMove({
+            color: record.color,
+            fenBefore: record.fenBefore,
+            fenAfter: record.fenAfter,
+            uci: record.uci,
+            evalBefore: before.score,
+            evalAfter: after.score,
+            evalBeforePrevious: twoPliesBack,
+            bestUci,
+            bookMove: isBookMove(currentMoves.slice(0, index + 1).map((move) => move.san)),
+            isRecapture,
+          });
           const bestSan = uciToSan(record.fenBefore, bestUci);
           patchMove(record.id, {
             ...basePatch,
@@ -271,6 +329,7 @@ export default function App() {
             loss: info.loss,
             accuracy: info.accuracy,
             bestSan,
+            reason: info.reason,
           });
         } else {
           patchMove(record.id, { ...basePatch, verdict: 'unavailable' });
@@ -318,7 +377,9 @@ export default function App() {
       aiReason: reason,
     };
 
-    setMoves((previous) => [...previous, record]);
+    const nextMoves = [...movesRef.current, record];
+    movesRef.current = nextMoves;
+    setMoves(nextMoves);
     setFen(move.after);
     setLastMove({ from: move.from, to: move.to });
     setSelected(null);
@@ -493,9 +554,12 @@ export default function App() {
     aiColorRef.current = color === 'w' ? 'b' : 'w';
     countedGameRef.current = false;
     learnedRef.current.clear();
+    movesRef.current = [];
+    startedAtRef.current = Date.now();
 
     setPlayerColor(color);
     setGameId(gameIdRef.current);
+    setGameKey(newGameKey());
     setFen(game.fen());
     setMoves([]);
     setSelected(null);
@@ -532,6 +596,18 @@ export default function App() {
     }
   }
 
+  function toggleShowEval() {
+    setShowEval((current) => {
+      const next = !current;
+      try {
+        window.localStorage.setItem(SHOW_EVAL_KEY, next ? '1' : '0');
+      } catch {
+        // Ignore blocked storage.
+      }
+      return next;
+    });
+  }
+
   function undoMove() {
     if (phaseRef.current !== 'player' && phaseRef.current !== 'over') return;
     if (result?.type === 'resign') return;
@@ -557,7 +633,7 @@ export default function App() {
       removed += 1;
     }
 
-    const removedRecords = moves.slice(Math.max(0, moves.length - removed));
+    const removedRecords = movesRef.current.slice(Math.max(0, movesRef.current.length - removed));
     let lostFirstMove = false;
     mutateProfile((draft) => {
       for (const old of removedRecords) {
@@ -574,7 +650,9 @@ export default function App() {
     });
     if (lostFirstMove) countedGameRef.current = false;
 
-    setMoves((previous) => previous.slice(0, Math.max(0, previous.length - removed)));
+    const nextMoves = movesRef.current.slice(0, Math.max(0, movesRef.current.length - removed));
+    movesRef.current = nextMoves;
+    setMoves(nextMoves);
     setFen(game.fen());
     const remaining = game.history({ verbose: true });
     const previousMove = remaining[remaining.length - 1];
@@ -642,6 +720,104 @@ export default function App() {
     showToast('Style memory cleared.');
   }
 
+  function deleteHistoryGame(id: string) {
+    setHistoryGames((previous) => {
+      const next = removeGame(previous, id);
+      saveHistory(next);
+      return next;
+    });
+  }
+
+  function clearHistory() {
+    clearHistoryStorage();
+    setHistoryGames([]);
+    showToast('History cleared.');
+  }
+
+  /** Save the Review tab ratings of every move (you and the clone) on the current game. */
+  function applyReviewRatings(verdicts: (Verdict | 'unavailable')[]) {
+    setMoves((previous) => {
+      let changed = false;
+      const next = previous.map((move, index) => {
+        const verdict = verdicts[index];
+        if (!verdict || verdict === 'unavailable' || move.verdict === verdict) return move;
+        changed = true;
+        return { ...move, verdict };
+      });
+      return changed ? next : previous;
+    });
+  }
+
+  /** Save ratings that History worked out for a saved game. */
+  function rateHistoryGame(id: string, verdicts: (Verdict | 'unavailable')[]) {
+    setHistoryGames((previous) => {
+      let changed = false;
+      const next = previous.map((game) => {
+        if (game.id !== id) return game;
+        let gameChanged = false;
+        const ratedMoves = game.moves.map((move, index) => {
+          const verdict = verdicts[index];
+          if (!verdict || verdict === 'unavailable' || move.verdict === verdict) return move;
+          gameChanged = true;
+          return { ...move, verdict };
+        });
+        if (!gameChanged) return game;
+        changed = true;
+        return { ...game, moves: ratedMoves };
+      });
+      if (!changed) return previous;
+      saveHistory(next);
+      return next;
+    });
+    if (id === gameKey) applyReviewRatings(verdicts);
+  }
+
+  // Save a snapshot of the current game after every change, so History stays up to date.
+  useEffect(() => {
+    if (moves.length === 0) {
+      setHistoryGames((previous) => {
+        if (!previous.some((game) => game.id === gameKey)) return previous;
+        const next = removeGame(previous, gameKey);
+        saveHistory(next);
+        return next;
+      });
+      return;
+    }
+    const sans = moves.map((move) => move.san);
+    const info = detectOpening(sans);
+    const graded = moves.filter(
+      (move) =>
+        move.actor === 'you' &&
+        move.verdict &&
+        move.verdict !== 'unavailable' &&
+        move.accuracy !== undefined,
+    );
+    const snapshot: SavedGame = {
+      id: gameKey,
+      startedAt: startedAtRef.current,
+      updatedAt: Date.now(),
+      playerColor,
+      moves: moves.map((move) => ({
+        san: move.san,
+        color: move.color,
+        actor: move.actor,
+        verdict: move.verdict,
+      })),
+      plies: moves.length,
+      result,
+      opening: info ? { eco: info.eco, name: info.name } : null,
+      accuracy: averageAccuracy(graded.map((move) => move.accuracy as number)),
+      finished: result !== null,
+    };
+    setHistoryGames((previous) => {
+      const next = upsertGame(previous, snapshot);
+      saveHistory(next);
+      return next;
+    });
+  }, [moves, result, playerColor, gameKey]);
+
+  const opening = useMemo(() => detectOpening(moves.map((move) => move.san)), [moves]);
+
   function statusText(): string {
     if (phase === 'over') return result ? resultTitle(result, playerColor) : 'Game over';
     if (phase === 'ai') return 'Doppelgänger is choosing a move…';
@@ -707,6 +883,38 @@ export default function App() {
       </header>
 
       <main className="app-main">
+        <nav className="app-tabs" role="tablist" aria-label="Sections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'play'}
+            className={`app-tab ${tab === 'play' ? 'active' : ''}`}
+            onClick={() => setTab('play')}
+          >
+            Play
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'review'}
+            className={`app-tab ${tab === 'review' ? 'active' : ''}`}
+            onClick={() => setTab('review')}
+          >
+            Review
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'history'}
+            className={`app-tab ${tab === 'history' ? 'active' : ''}`}
+            onClick={() => setTab('history')}
+          >
+            History
+            {historyGames.length > 0 && <span className="tab-badge">{historyGames.length}</span>}
+          </button>
+        </nav>
+
+        {tab === 'play' && (
         <div className="workspace">
           <SidePanel
             playerColor={playerColor}
@@ -747,6 +955,7 @@ export default function App() {
               evalWhiteShare={evalShare}
               evalLabel={boardEvalLabel}
               evalPending={engineStatus === 'loading' || phase === 'review'}
+              showEval={showEval}
               onSquareClick={handleSquareClick}
               onDragStartSquare={selectSquare}
               onDropMove={attemptMove}
@@ -777,6 +986,16 @@ export default function App() {
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
+                  onClick={toggleShowEval}
+                  aria-pressed={!showEval}
+                  title={showEval ? 'Hide the Stockfish rating for this match' : 'Show the Stockfish rating again'}
+                >
+                  {showEval ? <EyeOff size={15} /> : <Eye size={15} />}
+                  {showEval ? 'Hide rating' : 'Show rating'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
                   onClick={undoMove}
                   disabled={undoDisabled}
                 >
@@ -802,6 +1021,40 @@ export default function App() {
                 </button>
               </div>
             </div>
+
+            <div className="opening-bar" aria-live="polite">
+              <div className="opening-main">
+                <span className="card-kicker">Opening</span>
+                {opening ? (
+                  <div className="opening-line">
+                    <strong>{opening.name}</strong>
+                    <span className="opening-eco">{opening.eco}</span>
+                  </div>
+                ) : (
+                  <div className="opening-line">
+                    <strong>{moves.length === 0 ? 'Waiting for the first move' : 'Unnamed opening'}</strong>
+                  </div>
+                )}
+              </div>
+              {opening && opening.inBook && opening.next.length > 0 && (
+                <div className="opening-next">
+                  <span className="mini-label">Heading toward</span>
+                  <div className="chip-row">
+                    {opening.next.map((next) => (
+                      <span className="move-chip opening-chip" key={next.san} title={next.name ?? undefined}>
+                        <strong>{nextSanLabel(next.san, moves.length)}</strong>
+                        {next.name && <em>{next.name}</em>}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {opening && !opening.inBook && moves.length > 0 && (
+                <p className="opening-note">
+                  Out of the book after {opening.bookPlies} {opening.bookPlies === 1 ? 'move' : 'plies'}.
+                </p>
+              )}
+            </div>
           </section>
 
           <ReviewPanel
@@ -810,9 +1063,33 @@ export default function App() {
             engineStatus={engineStatus}
             engineError={engineError}
             result={result}
+            showEval={showEval}
             onCopyPgn={() => { void handleCopyPgn(); }}
           />
         </div>
+        )}
+
+        {tab === 'review' && (
+          <ReviewTab
+            gameKey={gameKey}
+            moves={moves}
+            playerColor={playerColor}
+            result={result}
+            peekCache={(target) => cacheRef.current.get(target)}
+            onRated={applyReviewRatings}
+            onBackToGame={() => setTab('play')}
+          />
+        )}
+
+        {tab === 'history' && (
+          <HistoryTab
+            games={historyGames}
+            onDelete={deleteHistoryGame}
+            onClear={clearHistory}
+            onRated={rateHistoryGame}
+            onBackToGame={() => setTab('play')}
+          />
+        )}
 
         <footer className="page-footer">
           <span>Stockfish 19 Lite · GPLv3</span>
@@ -827,7 +1104,10 @@ export default function App() {
         <ResultModal
           result={result}
           playerColor={playerColor}
-          onReview={() => setResultDismissed(true)}
+          onReview={() => {
+            setResultDismissed(true);
+            setTab('review');
+          }}
           onNewGame={() => startNewGame(playerColor)}
         />
       )}
